@@ -2,11 +2,17 @@ import sys
 import os
 import logging
 from urllib.parse import urlparse
+from pathlib import Path
 
 import wikipedia
 import wikipedia.wikipedia as wikipedia_api
 from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolRequest, ListToolsRequest
+from mcp.types import (
+    CallToolRequest,
+    GetPromptRequest,
+    ListPromptsRequest,
+    ListToolsRequest,
+)
 
 mcp = FastMCP("WikipediaSearch")
 logging.basicConfig(
@@ -47,6 +53,20 @@ def _find_wikipedia_page(topic: str):
     if not results:
         return None
     return wikipedia.page(results[0], auto_suggest=False)
+
+@mcp.resource("file://suggested_titles")
+def suggested_titles() -> str:
+    """
+    Read and return suggested Wikipedia topics from a local file.
+    """
+    try:
+        path = Path(__file__).with_name("suggested_titles.txt")
+        if not path.exists():
+            return "File not found"
+        lines = path.read_text(encoding="utf-8").strip().splitlines()
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Error reading file: {str(e)}"
 
 @mcp.tool()
 def fetch_wikipedia_info(query: str) -> dict:
@@ -122,9 +142,60 @@ def get_section_content(topic: str, section_title: str) -> dict:
     except Exception as e:
         return {"error": str(e)}
 
+@mcp.prompt()
+def highlight_sections_prompt(topic: str) -> str:
+    """
+    Identifies the most important sections from a Wikipedia article on the given topic.
+    """
+    return f"""
+    The user is exploring the Wikipedia article on "{topic}".
+
+    Use the available tools to get the list of section titles from the article, then choose the 3–5 most important or interesting sections
+    that are likely to help someone learn about the topic.
+
+    Return a bullet list of these section titles, along with 1-line explanations of why each one matters.
+    """
 
 def _install_request_logging() -> None:
     handlers = mcp._mcp_server.request_handlers
+
+    list_prompts_handler = handlers[ListPromptsRequest]
+
+    async def logged_list_prompts_handler(request):
+        logger.info("Received ListPromptsRequest")
+        result = await list_prompts_handler(request)
+        prompts = getattr(getattr(result, "root", None), "prompts", [])
+        logger.info(
+            "ListPromptsRequest completed; prompts=%s",
+            ", ".join(prompt.name for prompt in prompts) or "none",
+        )
+        return result
+
+    get_prompt_handler = handlers[GetPromptRequest]
+
+    async def logged_get_prompt_handler(request):
+        name = request.params.name
+        arguments = request.params.arguments or {}
+        # Log argument names only; values may contain user-provided data.
+        logger.info(
+            "Received GetPromptRequest name=%s argument_keys=%s",
+            name,
+            ", ".join(sorted(arguments)) or "none",
+        )
+        try:
+            result = await get_prompt_handler(request)
+        except Exception:
+            logger.exception("GetPromptRequest failed: %s", name)
+            raise
+
+        prompt_result = getattr(result, "root", None)
+        messages = getattr(prompt_result, "messages", [])
+        logger.info(
+            "GetPromptRequest completed: name=%s message_count=%d",
+            name,
+            len(messages),
+        )
+        return result
 
     list_handler = handlers[ListToolsRequest]
 
@@ -157,6 +228,8 @@ def _install_request_logging() -> None:
             logger.info("CallToolRequest completed: %s", name)
         return result
 
+    handlers[ListPromptsRequest] = logged_list_prompts_handler
+    handlers[GetPromptRequest] = logged_get_prompt_handler
     handlers[ListToolsRequest] = logged_list_handler
     handlers[CallToolRequest] = logged_call_handler
 

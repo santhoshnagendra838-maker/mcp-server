@@ -141,13 +141,151 @@ def _format_content(content) -> str:
     return str(content)
 
 
+async def list_mcp_resources(session):
+    """Return the resources advertised by the connected MCP server."""
+    response = await session.list_resources()
+    return response.resources
+
+
+async def read_mcp_resource(session, resource_uri: str):
+    """Read a resource by its MCP URI."""
+    return await session.read_resource(resource_uri)
+
+
+def _format_resource_result(result) -> str:
+    """Format the text contents of an MCP resource for display."""
+    parts = []
+    for item in result.contents:
+        text = getattr(item, "text", None)
+        if text is not None:
+            parts.append(text)
+        else:
+            parts.append(str(item))
+    return "\n".join(parts)
+
+
+async def list_mcp_prompts(session):
+    """Return the prompts advertised by the connected MCP server."""
+    response = await session.list_prompts()
+    return response.prompts
+
+
+async def invoke_mcp_prompt(session, prompt_name: str, arguments: dict | None = None):
+    """Request a rendered prompt from the MCP server."""
+    return await session.get_prompt(prompt_name, arguments=arguments or {})
+
+
+def _format_prompt_result(result) -> str:
+    """Format the prompt messages returned by an MCP server for terminal output."""
+    rendered_messages = []
+    for message in result.messages:
+        content = message.content
+        text = getattr(content, "text", None)
+        if text is not None:
+            rendered_content = text
+        else:
+            rendered_content = _format_content(content)
+        rendered_messages.append(f"{message.role}: {rendered_content}")
+    return "\n\n".join(rendered_messages)
+
+
+async def handle_mcp_command(session, command: str) -> bool:
+    """Handle MCP resource and prompt commands; return False for regular chat."""
+    if command == "/resources":
+        resources = await list_mcp_resources(session)
+        if not resources:
+            print("The MCP server does not currently advertise any resources.")
+            return True
+
+        print("Available MCP resources:")
+        for resource in resources:
+            print(f"- {resource.name} ({resource.uri})")
+        print("Use /resource <name or URI> to read one.")
+        return True
+
+    if command == "/resource" or command.startswith("/resource "):
+        parts = command.split(maxsplit=1)
+        if len(parts) != 2:
+            print("Usage: /resource <name or URI>")
+            return True
+
+        requested_resource = parts[1]
+        resources = await list_mcp_resources(session)
+        resource = next(
+            (
+                item for item in resources
+                if item.name == requested_resource or str(item.uri) == requested_resource
+            ),
+            None,
+        )
+        if resource is None:
+            print("Resource not found. Use /resources to list available resources.")
+            return True
+
+        result = await read_mcp_resource(session, str(resource.uri))
+        print(f"\nResource: {resource.name} ({resource.uri})\n")
+        print(_format_resource_result(result))
+        return True
+
+    if command == "/prompts":
+        prompts = await list_mcp_prompts(session)
+        if not prompts:
+            print("The MCP server does not currently advertise any prompts.")
+            return True
+
+        print("Available MCP prompts:")
+        for prompt in prompts:
+            print(f"- {prompt.name}: {prompt.description or 'No description'}")
+            for argument in prompt.arguments or []:
+                required = "required" if argument.required else "optional"
+                print(f"    {argument.name} ({required}) - {argument.description or ''}")
+        return True
+
+    if command == "/prompt" or command.startswith("/prompt "):
+        parts = command.split(maxsplit=1)
+        if len(parts) != 2:
+            print("Usage: /prompt <name>")
+            return True
+
+        prompt_name = parts[1]
+        prompts = await list_mcp_prompts(session)
+        prompt = next((item for item in prompts if item.name == prompt_name), None)
+        if prompt is None:
+            print(f"Unknown prompt '{prompt_name}'. Use /prompts to list available prompts.")
+            return True
+
+        arguments = {}
+        for argument in prompt.arguments or []:
+            required_label = "required" if argument.required else "optional"
+            value = input(
+                f"{argument.name} ({required_label})"
+                f"{': ' + argument.description if argument.description else ''}: "
+            ).strip()
+            if value:
+                arguments[argument.name] = value
+            elif argument.required:
+                print(f"'{argument.name}' is required; prompt was not invoked.")
+                return True
+
+        result = await invoke_mcp_prompt(session, prompt_name, arguments)
+        print("\nRendered MCP prompt:\n")
+        print(_format_prompt_result(result))
+        return True
+
+    return False
+
+
 async def main():
     async with stdio_client(server_params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
 
             agent = await create_graph(session)
-            print("Wikipedia MCP agent is ready.")
+            print(
+                "Wikipedia MCP agent is ready. Use /resources to list resources, "
+                "/resource <name or URI> to read one, /prompts to list prompts, "
+                "or /prompt <name> to render one."
+            )
 
             while True:
                 user_input = input("\nYou: ").strip()
@@ -157,6 +295,8 @@ async def main():
                     continue
 
                 try:
+                    if await handle_mcp_command(session, user_input):
+                        continue
                     response = await agent.ainvoke(
                         {"messages": [("user", user_input)]},
                         config={"configurable": {"thread_id": "wiki-session"}},
